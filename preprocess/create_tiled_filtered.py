@@ -62,7 +62,10 @@ def split_labels(
     with open(label_path, "r") as f:
         lines = f.readlines()
     bboxes = [list(map(float, line.strip().split()[0:])) for line in lines]
+    return split_boxes(bboxes, tile_size, num_tiles, img_width, img_height, area_threshold)
 
+
+def split_boxes(bboxes, tile_size, num_tiles, img_width, img_height, area_threshold):
     tile_bboxes = [[] for _ in range(num_tiles)]
 
     # Ceil needed due to img_width being the original and not the padded image width

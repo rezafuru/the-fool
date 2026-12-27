@@ -61,7 +61,7 @@ datasets:
   xview:
     name: *xview_filename
     type: 'VideoFolder'
-    dota_root: &root_dir_xview !join [ *root_dir_datasets!join [ *root_dir_datasets, '/leo/tiled/', *floodnet_filename], ]
+    dota_root: &root_dir_xview !join [ *root_dir_datasets, *xview_filename ]
     splits:
       val:
         dataset_id: &xview_val !join [ *xview_filename, '/val' ]

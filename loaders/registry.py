@@ -140,7 +140,7 @@ class VideoFolder(Dataset):
             # self.sample_folders = [subdir for subdir in splitdir.iterdir() if subdir.is_dir()]
             # self.sample_folders = [subdir for subdir in splitdir.glob("**/*") if subdir.is_dir()]
             self.sample_folders = [
-                subdir for subdir in splitdir.rglob("*/*") if subdir.is_dir()
+                subdir for subdir in sorted(splitdir.rglob("*/*")) if subdir.is_dir()
             ]
             # if not list(splitdir.iterdir()) == self.sample_folders:
             #     logger.warning(f"{splitdir} has non sequence files (that probably shouldn't be there)")
@@ -212,7 +212,7 @@ class MultiVideoFolder(VideoFolder):
         self.sample_folders = [
             subdir
             for splitdir in splitdirs
-            for subdir in splitdir.rglob("*/*")
+            for subdir in sorted(splitdir.rglob("*/*"))
             if subdir.is_dir()
         ]
         # if not list(splitdir.iterdir()) == self.sample_folders:
@@ -288,7 +288,7 @@ class ImageFolderNoLabel(Dataset):
             root = Path(root)
 
         # store paths to all files in the directory
-        self.samples = [str(f) for f in root.iterdir() if f.is_file()]
+        self.samples = [str(f) for f in sorted(root.iterdir()) if f.is_file()]
 
         self.transform = transform or nn.Identity()
         self.target_transform = target_transform or nn.Identity()
@@ -326,7 +326,7 @@ class MultiImageFolderNoLabel(ImageFolderNoLabel):
         self.samples = []
         for root in roots:
             sublist = []
-            for f in root.iterdir():
+            for f in sorted(root.iterdir()):
                 if f.is_file():
                     sublist.append(str(f))
             assert len(sublist) > 0

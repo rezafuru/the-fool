@@ -1,0 +1,13 @@
+# Python 3.11. Install separately from the compression stack.
+torch==2.6.0
+torchvision==0.21.0
+ultralytics==8.3.13
+numpy==1.26.4
+opencv-python==4.10.0.84
+shapely==2.0.6
+PyYAML>=6,<7
+pandas==2.2.3
+matplotlib==3.9.4
+scipy==1.15.3
+Pillow==11.3.0
+tqdm>=4.64

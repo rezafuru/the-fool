@@ -182,3 +182,10 @@ fabric.properties
 .idea/caches/build_file_checksums.ser
 
 .idea
+# Local experiments and checkpoints
+*.pt
+*.pth
+runs/
+resources/weights/
+.venv-*/
+/work/

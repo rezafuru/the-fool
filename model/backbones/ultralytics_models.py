@@ -24,10 +24,16 @@ def new_init(
     dnn=False,
     data=None,
     fp16=False,
+    batch=1,
     fuse=False,
     verbose=True,
 ):
-    old_init(self, weights, device, dnn, data, fp16, fuse, verbose)
+    old_init(self, weights, device=device, dnn=dnn, data=data, fp16=fp16,
+             batch=batch, fuse=fuse, verbose=verbose)
+    analysis = getattr(getattr(weights, "compression_module", None), "g_a", None)
+    if getattr(analysis, "seq_len", 1) > 1:
+        # Ultralytics warms up PyTorch models with a single image, which cannot form a group.
+        self.warmup = lambda imgsz: None
 
 
 logger.info("patching AutoBackend __init__...")

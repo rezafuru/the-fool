@@ -49,7 +49,7 @@ from model.ntc.recon.recon_model import ReconModel
 # from model.ntc.residual.residual_base import ModularResidualImageCompressionModel
 
 from torchdistill.common.constant import def_logger
-from torchdistill.common.module_util import freeze_module_params, unfreeze_module_params
+from torchdistill.common.module_util import freeze_module_params
 from torchdistill.misc.log import MetricLogger
 
 logger = def_logger.getChild(__name__)
@@ -269,7 +269,6 @@ class UltralyticsmAPEvaluation(EvaluationMetric):
         ).__dict__
         eval_data = ultralytics_default_overrides["data"]
         model = model.to(device)
-        freeze_module_params(model)
         ultralytics_default_overrides["device"] = device
         ultralytics_default_overrides["data"] = os.path.expanduser(
             ultralytics_default_overrides["data"]
@@ -289,8 +288,23 @@ class UltralyticsmAPEvaluation(EvaluationMetric):
         #     validator = DetectionValidator(
         #         args=IterableSimpleNamespace(**validator_args)
         #     )
-        validator = DetectionValidator(args=IterableSimpleNamespace(**validator_args))
-        stats = validator(model=model)
+        validator_type = DetectionValidator
+        if torch.device(device).type == "mps":
+            from train.train_dota import mps_validator
+            validator_type = mps_validator()
+        validator = validator_type(args=IterableSimpleNamespace(**validator_args))
+        # AutoBackend freezes all parameters, including trainable codec layers.
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        try:
+            stats = validator(model=model)
+        finally:
+            for parameter in trainable:
+                parameter.requires_grad_(True)
+        # Ultralytics returns NumPy scalars such as fitness. Keep checkpoints loadable
+        # with torch.load(weights_only=True).
+        if isinstance(stats, dict):
+            stats = {key: value.item() if isinstance(value, np.generic) else value
+                     for key, value in stats.items()}
 
         def _log_info(*l_args, **l_kwargs):
             logger.info(*l_args, **l_kwargs)
@@ -310,10 +324,6 @@ class UltralyticsmAPEvaluation(EvaluationMetric):
             model.compression_module.use_kp_weights = False
         # del model
 
-        if hasattr(model, "compression_module"):
-            unfreeze_module_params(model.compression_module)
-            if hasattr(model.compression_module, "feature_extractor"):
-                freeze_module_params(model.compression_module.feature_extractor)
         if empty_cache:
             torch.cuda.empty_cache()
         return stats
@@ -672,9 +682,8 @@ class BppEvaluation(EvaluationMetric):
         else:
             b, _, h, w = images.size()
         num_pixels = b * h * w
-        bpp = (
-            sum(len(s[0]) for s in model.compress(images)["strings"]) * 8.0 / num_pixels
-        )
+        streams = model.compress(images)["strings"]
+        bpp = sum(len(chunk) for stream in streams for chunk in stream) * 8.0 / num_pixels
         metric_logger.meters["bpp"].update(bpp, n=b)
 
     @staticmethod
@@ -751,10 +760,10 @@ class BppEvaluation(EvaluationMetric):
             eval_fun = BppEvaluation._eval_inference
         else:
             eval_fun = BppEvaluation._eval_estimation
-        metric_logger = MetricLogger(delimiter="  ")
 
         result_dict = dict()
         for key, data_loader in data_loader.items():
+            metric_logger = MetricLogger(delimiter="  ")
             prefix = f"{Path(key).stem}" if key != "" else key
             for images, _ in metric_logger.log_every(data_loader, log_freq, f"{header} {prefix}"):
                 if isinstance(images, Tensor):

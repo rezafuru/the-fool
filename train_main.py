@@ -1,6 +1,8 @@
 import datetime
+import json
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 import torch
@@ -8,6 +10,8 @@ from torch import nn
 from torch.backends import cudnn
 from torch.utils.data import DataLoader
 
+from experiments import identity
+import loaders.registry  # Register the project datasets before reading the training config.
 from log_manager.wandb_metric_logger import WandBMetricLogger
 from misc.eval import get_eval_metrics
 from misc.loss import LPIPSLoss, CharbonnierLoss
@@ -36,6 +40,7 @@ from torchdistill.datasets import util as dataset_util
 from torchdistill.datasets.util import build_data_loader
 from torchdistill.misc.log import SmoothedValue
 from train.train_util import (
+    save_epoch,
     build_update_string,
     common_setup,
     compute_and_apply_aux_loss,
@@ -43,6 +48,7 @@ from train.train_util import (
     load_params_metrics,
     get_argparser,
     get_student_teacher,
+    rng_state,
     validate,
 )
 
@@ -142,6 +148,8 @@ def train(
         resume: bool,
         main_metric: str,
         pre_eval_teacher: bool = False,
+        latest_path: Optional[Path] = None,
+        run_identity: Optional[str] = None,
 ) -> NetworkWithCompressionModule:
     log_freq = train_config["log_freq"]
     aux_loss_epochs = train_config["aux_loss_epochs"]
@@ -170,7 +178,9 @@ def train(
         training_box=training_box,
         student_model=student_model,
         resume=resume,
-        ckpt_path=ckpt_path,
+        ckpt_path=latest_path or ckpt_path,
+        best_path=ckpt_path if latest_path else None,
+        inputs=run_identity,
     )
     start_epoch = training_box.current_epoch
     curr_stage = (
@@ -209,7 +219,7 @@ def train(
                 wdb_logger=metric_logger.wandblogger,
                 epoch=epoch,
             )
-        # todo optional visualization and logging to wandb
+        update = False
         if (epoch + 1) % train_config.get("eval_frequency", 1) == 0:
             result_dict = validate(
                 model=student_model_without_ddp,
@@ -238,13 +248,14 @@ def train(
                 # logger.info(f"Best {main_metric}: {track_metrics[main_metric]:.4f} -> {result_dict[main_metric]:.4f} with bpp {track_metrics['bpp']:.4f} -> {result_dict['bpp']:.4f}")
                 track_metrics = result_dict
                 logger.info("Updating ckpt at {}".format(ckpt_path))
-                save_ckpt(
-                    model=student_model_without_ddp,
-                    optimizer=training_box.optimizer,
-                    lr_scheduler=training_box.lr_scheduler,
-                    eval_metrics=track_metrics,
-                    output_file_path=ckpt_path,
-                )
+                if not latest_path:
+                    save_ckpt(
+                        model=student_model_without_ddp,
+                        optimizer=training_box.optimizer,
+                        lr_scheduler=training_box.lr_scheduler,
+                        eval_metrics=track_metrics,
+                        output_file_path=ckpt_path,
+                    )
                 logger.info("Visualizing output of new best model...")
             for eval_metric in eval_metrics.values():
                 eval_metric.viz_on_best(
@@ -254,6 +265,17 @@ def train(
                     epoch=epoch,
                 )
         training_box.post_process(metrics=track_metrics[main_metric])
+        if latest_path and is_main_process():
+            state = {"compressor": student_model_without_ddp.compression_module.state_dict()}
+            best = {"model": state, "eval_metrics": track_metrics} if update else None
+            save_epoch(latest_path, ckpt_path, {
+                "model": state,
+                "inputs": run_identity,
+                "optimizer": training_box.optimizer.state_dict(),
+                "lr_scheduler": training_box.lr_scheduler.state_dict(),
+                "eval_metrics": {**track_metrics, "epoch": epoch + 1},
+                "rng": rng_state(),
+            }, best)
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     logger.info("Finished Training.. total time {}".format(total_time_str))
@@ -291,12 +313,24 @@ def test(
 def main(args: Any):
     set_seed(args.seed)
     cudnn.deterministic = True
-    ckpt_path = args.config.replace("config", "resources/weights", 1).replace(
-        ".yaml", ".pt", 1
-    )
-
     config = yaml_util.load_yaml_file(args.config)
     common_setup(config, args)
+    ckpt_path = config.get("checkpoint_path") or args.config.replace("config", "resources/weights", 1).replace(
+        ".yaml", ".pt", 1
+    )
+    latest = Path(args.config).with_name("latest.pt") if config.get("save_latest") else None
+    # Model and loader construction mutate the configuration.
+    run_identity = identity(config, args.seed, args.device) if latest else None
+    requested = latest if latest and args.resume else ckpt_path
+    if (args.test_only or args.resume) and not os.path.isfile(requested):
+        raise FileNotFoundError(f"Missing checkpoint: {requested}")
+    if "reproduction" in config:
+        from preprocess.prepare_fool import dota_root, verify_inputs
+        from train.train_dota import clear_label_caches
+        verify_inputs(config, args.test_only)
+        clear_label_caches(dota_root(config), splits=("val",))
+        if not (args.test_only or args.resume or args.profile_only) and os.path.exists(ckpt_path):
+            raise FileExistsError(f"Choose a new training run or resume {ckpt_path}")
     models_config = config["model"]
     student_model_config = models_config.get("student", models_config)
     student_model_config["ckpt"] = ckpt_path
@@ -337,17 +371,15 @@ def main(args: Any):
         resume=args.resume,
         wandb_run_id=args.wandb_id,
     )
-    datasets_dict = dataset_util.get_all_datasets(config["datasets"])
-    train_config = config["train"]
-    training_box = get_training_box(
-        student_model=student,
-        teacher_model=teacher,
-        dataset_dict=datasets_dict,
-        train_config=train_config,
-        device=args.device,
-    )
-
     if not args.test_only:
+        train_config = config["train"]
+        training_box = get_training_box(
+            student_model=student,
+            teacher_model=teacher,
+            dataset_dict=dataset_util.get_all_datasets(config["datasets"]),
+            train_config=train_config,
+            device=args.device,
+        )
         train(
             teacher_model=teacher,
             student_model=student,
@@ -359,9 +391,12 @@ def main(args: Any):
             resume=args.resume,
             main_metric=student_model_config.get("main_metric", "map"),
             pre_eval_teacher=args.pre_eval_teacher,
+            latest_path=latest,
+            run_identity=run_identity,
         )
     else:
-        torch.cuda.synchronize()
+        if torch.device(args.device).type == "cuda":
+            torch.cuda.synchronize(args.device)
         logger.info("Loading best performing model")
         test_config = config["test"]
         test_loader_config = test_config.get("test_data_loaders")
@@ -369,6 +404,11 @@ def main(args: Any):
             logger.info("Finishing without Testing best performing model")
             return
 
+        test_ids = {loader["dataset_id"] for loader in test_loader_config.values()}
+        datasets_dict = dataset_util.get_all_datasets({
+            name: dataset for name, dataset in config["datasets"].items()
+            if any(split["dataset_id"] in test_ids for split in dataset["splits"].values())
+        })
         test_loaders = {
             path: build_data_loader(
                 datasets_dict[loader_config["dataset_id"]],
@@ -399,7 +439,7 @@ def main(args: Any):
         #     None,
         # )
         load_ckpt(model=student, ckpt_path=ckpt_path)
-        test(
+        results = test(
             student_model=student,
             teacher_model=teacher if args.test_teacher and teacher else None,
             device=args.device,
@@ -407,6 +447,12 @@ def main(args: Any):
             test_loader=test_loaders,
             metric_logger=metric_logger,
         )
+        if "reproduction" in config:
+            from train.train_dota import paired_report
+            report = paired_report(config, results, args.device)
+            path = Path(args.config).with_name("metrics.json")
+            path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            logger.info("Paired DOTA metrics at %s", path)
     metric_logger.finish()
 
 

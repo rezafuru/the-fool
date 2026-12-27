@@ -19,6 +19,8 @@ parts with you, especially, if you'd like to discuss potential collaboration for
 
 # Updates
 
+- [29.12.2026] I've added [two scripts](#run-fool) to make the experiments easier to reproduce. The first prepares
+  the datasets once. The second trains and evaluates YOLOv8m and FOOL.
 - [30.04.2025] I have uploade configurations and preprocessing & train code for the neural compression model. Apologies,
   it is quite a mess and its not how I would have implemened it if I started the project again today. If there
   is time, I will refactor it to make it more usable. The biggest challenge atm is to prepare the datasets, as we draw
@@ -32,9 +34,26 @@ parts with you, especially, if you'd like to discuss potential collaboration for
   on [Adversarial Robustness of Bottleneck Injected Deep Neural Networks for Task-Oriented Communication](https://arxiv.org/abs/2412.10265)
   has been accepted to IEEE ICMLCN 2025
 
+# Run FOOL
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run from the repository root.
+
+```sh
+uv run prepare.py
+uv run run_experiments.py
+```
+
+This one-epoch check trains YOLOv8m and FOOL-M, reloads both models and compares detection
+before and after compression. Results appear in `work/results/smoke/summary.csv`.
+
+Add `--suite detector` to both commands for full DOTA-v2.0 detector training, `--suite dota`
+for FOOL-M, or `--suite all` for the [full experiment set and required inputs](REPRODUCING.md).
+
 # Description
 
-TODO
+FOOL groups spatially adjacent tiles from an aerial image. An encoder compresses each group
+using keypoint information and attention across tiles. A decoder reconstructs the features expected
+by the remaining detector layers. The training target comes from a frozen detector prefix.
 
 ## Shallow Variational Bottlenecks
 
@@ -59,7 +78,7 @@ Among the other contributions, The work shows that:
 
 ## Architecture
 
-TODO
+![FOOL encoder, compressed features and task decoders](figs/arch-full.png)
 
 # Citation
 

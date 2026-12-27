@@ -79,7 +79,7 @@ class SideinfoWithKPCATT(ScaleHyperprior):
         self.detach_input_from_kps = detach_input_from_kps
         self.concat_kp_scores_input = concat_kp_scores_input
 
-    def forward(self, x: Tensor | List[Tensor], return_likelihoods=False):
+    def _latents(self, x: Tensor | List[Tensor]) -> Tuple[Tensor, Tensor]:
         if isinstance(x, list):
             x = torch.stack(x, dim=1)
             B, D, C, H, W = x.shape
@@ -94,7 +94,10 @@ class SideinfoWithKPCATT(ScaleHyperprior):
         y_kps = self.ds(keypixels)
         y_ca = self.ca(y, y_kps)
         z = self.h_a(y_ca)
-        y = y_ca if self.recon_ca_latent else y  # whether to use kps only as context for side-info
+        return (y_ca if self.recon_ca_latent else y), z
+
+    def forward(self, x: Tensor | List[Tensor], return_likelihoods=False):
+        y, z = self._latents(x)
         z_hat, z_likelihoods = self.entropy_bottleneck(z)
         gaussian_params = self.h_s(z_hat)
         scales_hat, means_hat = gaussian_params.chunk(2, 1)
@@ -109,16 +112,9 @@ class SideinfoWithKPCATT(ScaleHyperprior):
             return x_hat
 
     def compress(
-            self, x: Tensor
+            self, x: Tensor | List[Tensor]
     ) -> Mapping[str, Union[Tuple[Iterable[str], Iterable[str]], torch.Size]]:
-        y = self.g_a(x)
-        keynet_scores = self.kp_detector(K.color.rgb_to_grayscale(x))
-        keynet_scores = keynet_scores * x.detach()
-        y_kn = self.ds(keynet_scores)
-        y_kn = top_n_to_one(y_kn, self.num_keynet_features)
-        y_ca = self.ca(y, y_kn)
-        z = self.h_a(y_ca)
-        z = self.h_a(y)
+        y, z = self._latents(x)
 
         z_strings = self.entropy_bottleneck.compress(z)
         z_hat = self.entropy_bottleneck.decompress(z_strings, z.size()[-2:])

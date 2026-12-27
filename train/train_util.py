@@ -1,9 +1,13 @@
 import argparse
 import json
 import os
+import random
 from collections import defaultdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
+import numpy as np
 import pandas as pd
 import torch
 from compressai.models import CompressionModel
@@ -11,6 +15,7 @@ from torch import Tensor, nn
 from torch.backends import cudnn
 from torch.utils.data import DataLoader, Dataset
 
+from experiments import sha
 from log_manager.log_utils import prepare_local_log_file
 from log_manager.wandblogger import WandbLogger
 from misc.eval import EvaluationMetric
@@ -24,6 +29,64 @@ from torchdistill.core.training import TrainingBox
 from torchdistill.core.training import get_training_box as get_td_training_box
 
 logger = def_logger.getChild(__name__)
+
+
+def rng_state():
+    name, keys, *params = np.random.get_state()
+    state = {"python": random.getstate(), "numpy": (name, keys.tolist(), *params),
+             "torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    if torch.backends.mps.is_available():
+        state["mps"] = torch.mps.get_rng_state()
+    return state
+
+
+def restore_rng_state(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    if "mps" in state and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(state["mps"])
+
+
+def atomic_save(checkpoint, path):
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            torch.save(checkpoint, tmp)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def save_epoch(latest, best, state, improvement=None):
+    """Keep the previous best until the new resume state is on disk."""
+    best = Path(best)
+    pending = best.with_suffix(".pending")
+    if improvement is not None:
+        atomic_save(improvement, pending)
+    state["best_sha256"] = sha(pending if improvement is not None else best)
+    atomic_save(state, latest)
+    if improvement is not None:
+        pending.replace(best)
+
+
+def verify_epoch(saved, best, inputs):
+    best = Path(best)
+    if saved.get("inputs") != inputs:
+        raise ValueError("Training inputs changed since the saved epoch")
+    expected = saved["best_sha256"]
+    if best.exists() and sha(best) == expected:
+        return
+    pending = best.with_suffix(".pending")
+    if pending.exists() and sha(pending) == expected:
+        pending.replace(best)
+        return
+    raise ValueError(f"Missing or changed best checkpoint: {best}")
 
 
 def compute_and_apply_aux_loss(aux_loss_or_list: Union[List[Tensor], Tensor]):
@@ -234,6 +297,8 @@ def load_params_metrics(
         student_model: ModularImageCompressionModel,
         resume: bool,
         ckpt_path: str,
+        best_path=None,
+        inputs=None,
 ) -> Dict[str, Any]:
     """
     Load persisted training artifacts and return tracked metrics
@@ -247,12 +312,16 @@ def load_params_metrics(
             lr_scheduler=lr_scheduler,
         )
         track_metrics = ckpt["eval_metrics"]
+        if best_path:
+            verify_epoch(ckpt, best_path, inputs)
+        if "rng" in ckpt:
+            restore_rng_state(ckpt["rng"])
         logger.info(f"Loaded stored metrics {track_metrics}")
     else:
         track_metrics = defaultdict(
             float,
             {
-                "metrics/mAP50(B)": float("0"),
+                "metrics/mAP50(B)": float("-inf"),
                 "metrics/precision(B)": float("0"),
                 "metrics/recall(B)": float("0"),
                 "metrics/mAP50-95(B)": float("0"),
